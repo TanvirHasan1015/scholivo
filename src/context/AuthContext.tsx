@@ -52,6 +52,28 @@ function getSafeErrorCode(err: unknown): string {
   return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : 'unknown'
 }
 
+async function sendVerificationEmailWithContinueUrl(targetUser: User): Promise<void> {
+  const origin = typeof window !== 'undefined' ? window.location?.origin : ''
+  if (origin && /^https?:\/\//i.test(origin)) {
+    try {
+      await sendEmailVerification(targetUser, {
+        url: `${origin}/verify-email`,
+      })
+      return
+    } catch (err: unknown) {
+      const code = getSafeErrorCode(err)
+      if (
+        code !== 'auth/unauthorized-continue-uri' &&
+        code !== 'auth/invalid-continue-uri' &&
+        code !== 'auth/missing-continue-uri'
+      ) {
+        throw err
+      }
+    }
+  }
+  await sendEmailVerification(targetUser)
+}
+
 function isTransientFirestoreError(err: unknown): boolean {
   const code = ((err as { code?: string })?.code || '').toLowerCase()
   const msg = ((err as { message?: string })?.message || '').toLowerCase()
@@ -442,7 +464,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!newUser.emailVerified) {
         currentStep = 'auth:sendVerificationEmail'
         try {
-          await sendEmailVerification(newUser)
+          await sendVerificationEmailWithContinueUrl(newUser)
           verificationEmailSent = true
         } catch (verifyErr) {
           verificationEmailErrorCode = getSafeErrorCode(verifyErr)
@@ -474,7 +496,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!current) {
       throw new Error('No authenticated user found.')
     }
-    await sendEmailVerification(current)
+    await sendVerificationEmailWithContinueUrl(current)
   }
 
   const checkEmailVerification = async (): Promise<boolean> => {

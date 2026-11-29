@@ -1,11 +1,22 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { applyActionCode } from 'firebase/auth'
 import { Mail, RefreshCw, CheckCircle2, AlertCircle, LogOut, Send } from 'lucide-react'
+import { auth } from '@/lib/firebase'
 import { useAuth } from '@/context/AuthContext'
 import { BrandLogo } from '@/components/common/BrandLogo'
 import { Button } from '@/components/common/Button'
 
 const RESEND_COOLDOWN_SECONDS = 60
+const processedActionCodes = new Map<string, Promise<void>>()
+
+function applyVerificationCodeOnce(oobCode: string): Promise<void> {
+  const existing = processedActionCodes.get(oobCode)
+  if (existing) return existing
+  const request = applyActionCode(auth, oobCode)
+  processedActionCodes.set(oobCode, request)
+  return request
+}
 
 interface VerifyLocationState {
   initialEmailSent?: boolean
@@ -59,11 +70,22 @@ export default function VerifyEmail() {
   } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  const modeParam = searchParams.get('mode')
+  const oobCodeParam = searchParams.get('oobCode')
+  const hasEmailActionCode = Boolean(oobCodeParam && (!modeParam || modeParam === 'verifyEmail'))
 
   const navState = (location.state as VerifyLocationState | null) ?? null
   const initialEmailSent = navState?.initialEmailSent
   const initialEmailErrorCode = navState?.initialEmailErrorCode
 
+  const [resolvedActionCode, setResolvedActionCode] = useState<string | null>(null)
+  const [codeVerifiedSuccess, setCodeVerifiedSuccess] = useState(false)
+  const [codeVerificationError, setCodeVerificationError] = useState('')
+  const verifyingCode = Boolean(
+    hasEmailActionCode && oobCodeParam && resolvedActionCode !== oobCodeParam
+  )
   const [checking, setChecking] = useState(false)
   const [resending, setResending] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
@@ -89,6 +111,75 @@ export default function VerifyEmail() {
     initialEmailSent === false ? getInitialSendErrorMessage(initialEmailErrorCode) : ''
   )
   const lastAutoCheckRef = useRef(0)
+  const initialMountCheckDoneRef = useRef(false)
+
+  // Process incoming Firebase email verification link (?mode=verifyEmail&oobCode=...)
+  useEffect(() => {
+    if (!hasEmailActionCode || !oobCodeParam) return
+    let cancelled = false
+
+    ;(async () => {
+      try {
+        await applyVerificationCodeOnce(oobCodeParam)
+        if (auth.currentUser) {
+          await checkEmailVerification().catch(() => {})
+        }
+        if (!cancelled) {
+          setCodeVerificationError('')
+          setCodeVerifiedSuccess(true)
+          setResolvedActionCode(oobCodeParam)
+          setSearchParams({}, { replace: true })
+        }
+      } catch (err: unknown) {
+        const code = ((err as { code?: string })?.code || 'unknown').toLowerCase()
+        console.error('[Scholivo VerifyEmail] Applying verification code failed:', { code })
+        const alreadyVerified = auth.currentUser
+          ? await checkEmailVerification().catch(() => false)
+          : false
+        if (!cancelled) {
+          if (alreadyVerified) {
+            setCodeVerificationError('')
+            setCodeVerifiedSuccess(true)
+          } else if (code === 'auth/expired-action-code') {
+            setCodeVerificationError(
+              'This verification link has expired. Please request a new verification email.'
+            )
+          } else if (code === 'auth/invalid-action-code') {
+            setCodeVerificationError(
+              'This verification link is invalid or has already been used.'
+            )
+          } else {
+            setCodeVerificationError(
+              'Could not complete email verification. Please check your connection and try again.'
+            )
+          }
+          setResolvedActionCode(oobCodeParam)
+          setSearchParams({}, { replace: true })
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [hasEmailActionCode, oobCodeParam, checkEmailVerification, setSearchParams])
+
+  // Refresh verification status when returning directly to /verify-email (e.g. via Firebase Continue URL)
+  useEffect(() => {
+    if (
+      initialMountCheckDoneRef.current ||
+      loading ||
+      hasEmailActionCode ||
+      codeVerifiedSuccess ||
+      !user ||
+      emailVerified ||
+      initialEmailSent !== undefined
+    ) {
+      return
+    }
+    initialMountCheckDoneRef.current = true
+    checkEmailVerification().catch(() => {})
+  }, [loading, hasEmailActionCode, codeVerifiedSuccess, user, emailVerified, initialEmailSent, checkEmailVerification])
 
   // Countdown timer for resend cooldown
   useEffect(() => {
@@ -202,12 +293,102 @@ export default function VerifyEmail() {
     }
   }
 
-  if (loading) {
+  if (loading || verifyingCode) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50">
         <div className="flex flex-col items-center gap-4">
           <div className="w-10 h-10 rounded-2xl bg-blue-600/20 border border-blue-600 animate-pulse" />
-          <p className="text-slate-500 text-xs font-medium">Loading session…</p>
+          <p className="text-slate-500 text-xs font-medium">
+            {verifyingCode ? 'Verifying your email…' : 'Loading session…'}
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (codeVerifiedSuccess) {
+    const continuePath =
+      user && role === 'professor'
+        ? '/dashboard/professor'
+        : user && role === 'student'
+        ? '/dashboard/student'
+        : '/login'
+    const continueLabel =
+      user && (role === 'professor' || role === 'student')
+        ? 'Continue to Dashboard'
+        : 'Continue to Sign In'
+
+    return (
+      <div className="min-h-screen bg-slate-50/70 flex items-center justify-center px-4 py-16">
+        <div className="w-full max-w-md space-y-6">
+          <div className="text-center flex justify-center">
+            <BrandLogo iconSize="lg" textSize="lg" showTagline />
+          </div>
+
+          <div className="bg-white rounded-3xl border border-slate-200/80 p-8 shadow-2xs space-y-6">
+            <div className="flex flex-col items-center text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600">
+                <CheckCircle2 size={26} />
+              </div>
+
+              <div className="space-y-1.5">
+                <h1 className="font-display text-2xl font-bold text-slate-900 tracking-tight">
+                  Email verified!
+                </h1>
+                <p className="text-slate-500 text-sm">
+                  Your email address has been verified successfully. You can now continue to your Scholivo account.
+                </p>
+              </div>
+            </div>
+
+            <Button
+              type="button"
+              fullWidth
+              size="lg"
+              onClick={() => navigate(continuePath, { replace: true })}
+              className="shadow-xs"
+              id="continue-after-verification-btn"
+            >
+              <span>{continueLabel}</span>
+            </Button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (!user && codeVerificationError) {
+    return (
+      <div className="min-h-screen bg-slate-50/70 flex items-center justify-center px-4 py-16">
+        <div className="w-full max-w-md space-y-6">
+          <div className="text-center flex justify-center">
+            <BrandLogo iconSize="lg" textSize="lg" showTagline />
+          </div>
+
+          <div className="bg-white rounded-3xl border border-slate-200/80 p-8 shadow-2xs space-y-6">
+            <div className="flex flex-col items-center text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-red-50 border border-red-100 flex items-center justify-center text-red-600">
+                <AlertCircle size={26} />
+              </div>
+
+              <div className="space-y-1.5">
+                <h1 className="font-display text-2xl font-bold text-slate-900 tracking-tight">
+                  Verification link issue
+                </h1>
+                <p className="text-slate-500 text-sm">{codeVerificationError}</p>
+              </div>
+            </div>
+
+            <Button
+              type="button"
+              fullWidth
+              size="lg"
+              onClick={() => navigate('/login', { replace: true })}
+              className="shadow-xs"
+            >
+              <span>Sign In to Request a New Link</span>
+            </Button>
+          </div>
         </div>
       </div>
     )
@@ -226,6 +407,8 @@ export default function VerifyEmail() {
     }
     return <Navigate to="/login" replace />
   }
+
+  const activeErrorMessage = errorMessage || codeVerificationError
 
   return (
     <div className="min-h-screen bg-slate-50/70 flex items-center justify-center px-4 py-16">
@@ -286,13 +469,13 @@ export default function VerifyEmail() {
             </div>
           )}
 
-          {errorMessage && (
+          {activeErrorMessage && (
             <div
               role="alert"
               className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-semibold text-red-600 flex items-start gap-2.5"
             >
               <AlertCircle size={16} className="shrink-0 mt-0.5 text-red-500" />
-              <span>{errorMessage}</span>
+              <span>{activeErrorMessage}</span>
             </div>
           )}
 

@@ -11,6 +11,7 @@ import Login from '@/pages/auth/Login'
 import SignupRoleSelect from '@/pages/auth/SignupRoleSelect'
 import StudentSignup from '@/pages/auth/StudentSignup'
 import ProfessorSignup from '@/pages/auth/ProfessorSignup'
+import VerifyEmail from '@/pages/auth/VerifyEmail'
 import Search from '@/pages/search/Search'
 import ProfessorProfile from '@/pages/professor/ProfessorProfile'
 import NotFound from '@/pages/NotFound'
@@ -42,6 +43,7 @@ export default function App() {
               <Route path="/signup" element={<SignupRoleSelect />} />
               <Route path="/signup/student" element={<StudentSignup />} />
               <Route path="/signup/professor" element={<ProfessorSignup />} />
+              <Route path="/verify-email" element={<VerifyEmail />} />
               <Route path="/search" element={<Search />} />
               <Route path="/professor/:username" element={<ProfessorProfile />} />
 
