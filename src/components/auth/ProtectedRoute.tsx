@@ -7,7 +7,7 @@ interface ProtectedRouteProps {
 }
 
 export function ProtectedRoute({ allowedRoles }: ProtectedRouteProps) {
-  const { user, role, loading } = useAuth()
+  const { user, role, emailVerified, loading } = useAuth()
 
   if (loading) {
     return (
@@ -20,7 +20,15 @@ export function ProtectedRoute({ allowedRoles }: ProtectedRouteProps) {
     )
   }
 
-  if (!user || (role !== 'student' && role !== 'professor')) {
+  if (!user) {
+    return <Navigate to="/login" replace />
+  }
+
+  if (!emailVerified) {
+    return <Navigate to="/verify-email" replace />
+  }
+
+  if (role !== 'student' && role !== 'professor') {
     return <Navigate to="/login" replace />
   }
 

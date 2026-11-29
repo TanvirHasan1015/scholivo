@@ -49,7 +49,7 @@ const TITLES = [
 const COUNTRY_OPTIONS = COUNTRIES.map((c) => ({ value: c, label: c }))
 
 export default function ProfessorSignup() {
-  const { signUp, user: currentUser, role, loading: authLoading } = useAuth()
+  const { signUp, user: currentUser, role, emailVerified, loading: authLoading } = useAuth()
   const navigate = useNavigate()
   const [currentStep, setCurrentStep] = useState(0)
   const [error, setError] = useState('')
@@ -83,7 +83,11 @@ export default function ProfessorSignup() {
     setIsSubmitting(true)
     try {
       const accountData = accountForm.getValues()
-      await signUp(accountData.email, accountData.password, accountData.fullName, 'professor', async (user) => {
+      const {
+        user: createdUser,
+        verificationEmailSent,
+        verificationEmailErrorCode,
+      } = await signUp(accountData.email, accountData.password, accountData.fullName, 'professor', async (user) => {
         const newProfProfile = {
           uid: user.uid,
           fullName: accountData.fullName.trim(),
@@ -107,23 +111,55 @@ export default function ProfessorSignup() {
           recruitingStatus: 'actively_recruiting' as const,
         }
 
-        await setDoc(
-          doc(db, 'professors', user.uid),
-          {
-            ...newProfProfile,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        )
+        try {
+          await setDoc(
+            doc(db, 'professors', user.uid),
+            {
+              ...newProfProfile,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          )
+        } catch (profileErr) {
+          const profileCode = ((profileErr as { code?: string })?.code || 'unknown').toLowerCase()
+          console.error('[Scholivo ProfessorSignup] Required professor profile write failed:', {
+            step: 'firestore:professorProfile',
+            uid: user.uid,
+            code: profileCode,
+          })
+          throw profileErr
+        }
 
-        await syncUserDirectoryEntry(buildDirectoryEntryFromProfessor(newProfProfile))
+        try {
+          await syncUserDirectoryEntry(buildDirectoryEntryFromProfessor(newProfProfile))
+        } catch (dirErr) {
+          const dirCode = ((dirErr as { code?: string })?.code || 'unknown').toLowerCase()
+          console.warn('[Scholivo ProfessorSignup] Non-critical directory sync skipped during signup:', {
+            step: 'firestore:userDirectory',
+            uid: user.uid,
+            code: dirCode,
+          })
+        }
       })
 
-      navigate('/dashboard/professor', { replace: true })
+      if (createdUser.emailVerified) {
+        navigate('/dashboard/professor', { replace: true })
+      } else {
+        navigate('/verify-email', {
+          replace: true,
+          state: {
+            initialEmailSent: verificationEmailSent,
+            initialEmailErrorCode: verificationEmailErrorCode,
+          },
+        })
+      }
     } catch (err: unknown) {
       const code = ((err as { code?: string })?.code || '').toLowerCase()
       const msg = ((err as { message?: string })?.message || '').toLowerCase()
+      console.error('[Scholivo ProfessorSignup] Registration error:', {
+        code: code || 'unknown',
+      })
       if (code === 'auth/email-already-in-use') {
         setError('This email is already registered. Please sign in.')
       } else if (code === 'auth/invalid-email') {
@@ -141,10 +177,9 @@ export default function ProfessorSignup() {
         msg.includes('offline') ||
         msg.includes('network')
       ) {
-        setError('Network error while saving your profile. Please check your connection and click Create Account again to retry.')
+        setError('Network error while saving your profile. Please check your connection and click Create Professor Account again to retry.')
       } else {
         setError('Sign up failed while saving your profile. Please try again.')
-        console.error(err)
       }
     } finally {
       setIsSubmitting(false)
@@ -152,6 +187,9 @@ export default function ProfessorSignup() {
   }
 
   if (!authLoading && !isSubmitting && currentUser && (role === 'student' || role === 'professor')) {
+    if (!emailVerified) {
+      return <Navigate to="/verify-email" replace />
+    }
     return <Navigate to={role === 'professor' ? '/dashboard/professor' : '/dashboard/student'} replace />
   }
 

@@ -5,6 +5,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { Mail, Lock, Eye, EyeOff } from 'lucide-react'
 import { useAuth } from '@/context/AuthContext'
+import { auth } from '@/lib/firebase'
 import { Input } from '@/components/common/Input'
 import { Button } from '@/components/common/Button'
 import { BrandLogo } from '@/components/common/BrandLogo'
@@ -17,7 +18,7 @@ const schema = z.object({
 type FormData = z.infer<typeof schema>
 
 export default function Login() {
-  const { user, role, loading, sessionError, retrySession, signIn, logout } = useAuth()
+  const { user, role, emailVerified, loading, sessionError, retrySession, signIn, logout } = useAuth()
   const navigate = useNavigate()
   const [showPassword, setShowPassword] = useState(false)
   const [authError, setAuthError] = useState('')
@@ -29,8 +30,11 @@ export default function Login() {
     formState: { errors, isSubmitting },
   } = useForm<FormData>({ resolver: zodResolver(schema) })
 
-  // If already authenticated with a valid authoritative role, redirect straight to the user's dashboard
+  // If already authenticated with a valid authoritative role, redirect to verify-email or dashboard
   if (!loading && user && (role === 'student' || role === 'professor')) {
+    if (!emailVerified) {
+      return <Navigate to="/verify-email" replace />
+    }
     return (
       <Navigate
         to={role === 'professor' ? '/dashboard/professor' : '/dashboard/student'}
@@ -43,10 +47,14 @@ export default function Login() {
     setAuthError('')
     try {
       const resolvedRole = await signIn(data.email, data.password)
-      if (resolvedRole === 'professor') {
-        navigate('/dashboard/professor', { replace: true })
-      } else if (resolvedRole === 'student') {
-        navigate('/dashboard/student', { replace: true })
+      if (resolvedRole === 'professor' || resolvedRole === 'student') {
+        if (!auth.currentUser?.emailVerified) {
+          navigate('/verify-email', { replace: true })
+          return
+        }
+        navigate(resolvedRole === 'professor' ? '/dashboard/professor' : '/dashboard/student', {
+          replace: true,
+        })
       } else {
         setAuthError('Your account profile setup is incomplete. Please complete registration on the sign-up page.')
       }

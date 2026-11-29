@@ -53,7 +53,7 @@ const DEGREE_OPTIONS = [
 const COUNTRY_OPTIONS = COUNTRIES.map((c) => ({ value: c, label: c }))
 
 export default function StudentSignup() {
-  const { signUp, user: currentUser, role, loading: authLoading } = useAuth()
+  const { signUp, user: currentUser, role, emailVerified, loading: authLoading } = useAuth()
   const navigate = useNavigate()
   const [currentStep, setCurrentStep] = useState(0)
   const [error, setError] = useState('')
@@ -111,7 +111,11 @@ export default function StudentSignup() {
       const parsedGpa = parseFloat(academic.gpa)
       const parsedGpaScale = parseFloat(academic.gpaScale)
 
-      await signUp(accountData.email, accountData.password, accountData.fullName, 'student', async (user) => {
+      const {
+        user: createdUser,
+        verificationEmailSent,
+        verificationEmailErrorCode,
+      } = await signUp(accountData.email, accountData.password, accountData.fullName, 'student', async (user) => {
         const baseProfile = {
           uid: user.uid,
           fullName: accountData.fullName.trim(),
@@ -151,19 +155,51 @@ export default function StudentSignup() {
           }),
         }
 
-        await saveSplitStudentProfile(user.uid, {
-          ...newStudentProfile,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
+        try {
+          await saveSplitStudentProfile(user.uid, {
+            ...newStudentProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        } catch (profileErr) {
+          const profileCode = ((profileErr as { code?: string })?.code || 'unknown').toLowerCase()
+          console.error('[Scholivo StudentSignup] Required student profile write failed:', {
+            step: 'firestore:studentProfile',
+            uid: user.uid,
+            code: profileCode,
+          })
+          throw profileErr
+        }
 
-        await syncUserDirectoryEntry(buildDirectoryEntryFromStudent(newStudentProfile))
+        try {
+          await syncUserDirectoryEntry(buildDirectoryEntryFromStudent(newStudentProfile))
+        } catch (dirErr) {
+          const dirCode = ((dirErr as { code?: string })?.code || 'unknown').toLowerCase()
+          console.warn('[Scholivo StudentSignup] Non-critical directory sync skipped during signup:', {
+            step: 'firestore:userDirectory',
+            uid: user.uid,
+            code: dirCode,
+          })
+        }
       })
 
-      navigate('/dashboard/student', { replace: true })
+      if (createdUser.emailVerified) {
+        navigate('/dashboard/student', { replace: true })
+      } else {
+        navigate('/verify-email', {
+          replace: true,
+          state: {
+            initialEmailSent: verificationEmailSent,
+            initialEmailErrorCode: verificationEmailErrorCode,
+          },
+        })
+      }
     } catch (err: unknown) {
       const code = ((err as { code?: string })?.code || '').toLowerCase()
       const msg = ((err as { message?: string })?.message || '').toLowerCase()
+      console.error('[Scholivo StudentSignup] Registration error:', {
+        code: code || 'unknown',
+      })
       if (code === 'auth/email-already-in-use') {
         setError('This email is already registered. Please sign in.')
       } else if (code === 'auth/invalid-email') {
@@ -184,7 +220,6 @@ export default function StudentSignup() {
         setError('Network error while saving your profile. Please check your connection and click Create Account again to retry.')
       } else {
         setError('Sign up failed while saving your profile. Please try again.')
-        console.error(err)
       }
     } finally {
       setIsSubmitting(false)
@@ -192,6 +227,9 @@ export default function StudentSignup() {
   }
 
   if (!authLoading && !isSubmitting && currentUser && (role === 'student' || role === 'professor')) {
+    if (!emailVerified) {
+      return <Navigate to="/verify-email" replace />
+    }
     return <Navigate to={role === 'professor' ? '/dashboard/professor' : '/dashboard/student'} replace />
   }
 

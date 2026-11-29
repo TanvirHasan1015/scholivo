@@ -5,10 +5,13 @@ import { BrandLogo } from '@/components/common/BrandLogo'
 import { Button } from '@/components/common/Button'
 
 export default function SignupRoleSelect() {
-  const { user, role, loading } = useAuth()
+  const { user, role, emailVerified, loading } = useAuth()
   const navigate = useNavigate()
 
   if (!loading && user && (role === 'student' || role === 'professor')) {
+    if (!emailVerified) {
+      return <Navigate to="/verify-email" replace />
+    }
     return (
       <Navigate
         to={role === 'professor' ? '/dashboard/professor' : '/dashboard/student'}
