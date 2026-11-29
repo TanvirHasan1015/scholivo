@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -58,6 +58,7 @@ export default function StudentSignup() {
   const [currentStep, setCurrentStep] = useState(0)
   const [error, setError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const submittingRef = useRef(false)
 
   // Account form (validated step 0)
   const accountForm = useForm<AccountForm>({ resolver: zodResolver(accountSchema) })
@@ -93,6 +94,8 @@ export default function StudentSignup() {
   }
 
   const handleSubmit = async () => {
+    if (submittingRef.current || isSubmitting) return
+    submittingRef.current = true
     setError('')
     setIsSubmitting(true)
     try {
@@ -222,6 +225,7 @@ export default function StudentSignup() {
         setError('Sign up failed while saving your profile. Please try again.')
       }
     } finally {
+      submittingRef.current = false
       setIsSubmitting(false)
     }
   }

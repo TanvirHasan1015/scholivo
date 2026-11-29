@@ -8,6 +8,7 @@ import { BrandLogo } from '@/components/common/BrandLogo'
 import { Button } from '@/components/common/Button'
 
 const RESEND_COOLDOWN_SECONDS = 60
+const VERIFICATION_SENT_AT_KEY_PREFIX = 'scholivo_verify_email_sent_at_'
 const processedActionCodes = new Map<string, Promise<void>>()
 
 function applyVerificationCodeOnce(oobCode: string): Promise<void> {
@@ -27,21 +28,48 @@ function getCooldownStorageKey(uid: string): string {
   return `scholivo_verify_email_cooldown_${uid}`
 }
 
-function getRemainingCooldownSeconds(uid: string): number {
+function getSentTimestamp(uid?: string): number | null {
+  if (!uid) return null
+  try {
+    const raw = localStorage.getItem(`${VERIFICATION_SENT_AT_KEY_PREFIX}${uid}`)
+    if (raw) {
+      const ts = Number(raw)
+      if (Number.isFinite(ts) && ts > 0) return ts
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return null
+}
+
+function getRemainingCooldownSeconds(uid?: string, now = Date.now()): number {
+  if (!uid) return 0
+  const sentAt = getSentTimestamp(uid)
+  if (sentAt !== null) {
+    const expiresAt = sentAt + RESEND_COOLDOWN_SECONDS * 1000
+    const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000))
+    if (remaining > 0) return remaining
+  }
   try {
     const raw = sessionStorage.getItem(getCooldownStorageKey(uid))
     if (!raw) return 0
     const expiresAt = Number(raw)
     if (!Number.isFinite(expiresAt)) return 0
-    return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+    return Math.max(0, Math.ceil((expiresAt - now) / 1000))
   } catch {
     return 0
   }
 }
 
 function persistCooldown(uid: string, seconds: number) {
+  const now = Date.now()
   try {
-    sessionStorage.setItem(getCooldownStorageKey(uid), String(Date.now() + seconds * 1000))
+    localStorage.setItem(`${VERIFICATION_SENT_AT_KEY_PREFIX}${uid}`, String(now))
+  } catch {
+    // Ignore storage unavailability
+  }
+  try {
+    sessionStorage.setItem(getCooldownStorageKey(uid), String(now + seconds * 1000))
   } catch {
     // Ignore storage unavailability
   }
@@ -50,7 +78,7 @@ function persistCooldown(uid: string, seconds: number) {
 function getInitialSendErrorMessage(errorCode?: string): string {
   const code = (errorCode || '').toLowerCase()
   if (code === 'auth/too-many-requests') {
-    return 'Your account was created, but Firebase temporarily rate-limited sending the verification email. Please wait a moment or click Resend Verification Email to retry.'
+    return 'Your account was created, but Firebase temporarily rate-limited sending the verification email. Please wait a few minutes before requesting another email, and check your inbox or spam folder in case an earlier verification link already arrived.'
   }
   if (code === 'auth/network-request-failed') {
     return 'Your account was created, but a network error prevented sending the verification email. Click Resend Verification Email below to retry now.'
@@ -86,32 +114,51 @@ export default function VerifyEmail() {
   const verifyingCode = Boolean(
     hasEmailActionCode && oobCodeParam && resolvedActionCode !== oobCodeParam
   )
+
   const [checking, setChecking] = useState(false)
   const [resending, setResending] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
-  const [cooldown, setCooldown] = useState(() => {
+  const [manualSendStatus, setManualSendStatus] = useState<'idle' | 'sent' | 'failed'>('idle')
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [manualCooldownSeconds, setManualCooldownSeconds] = useState(() => {
     if (!user?.uid) return 0
-    const existing = getRemainingCooldownSeconds(user.uid)
-    if (existing > 0) return existing
+    const stored = getRemainingCooldownSeconds(user.uid)
+    if (stored > 0) return stored
     if (initialEmailSent === true) {
       persistCooldown(user.uid, RESEND_COOLDOWN_SECONDS)
       return RESEND_COOLDOWN_SECONDS
     }
     return 0
   })
-  const [emailConfirmedSent, setEmailConfirmedSent] = useState(() => {
-    if (initialEmailSent === true) return true
-    if (initialEmailSent === false) return false
-    if (user?.uid && getRemainingCooldownSeconds(user.uid) > 0) return true
-    return false
-  })
+
   const [successMessage, setSuccessMessage] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [errorMessage, setErrorMessage] = useState(() =>
     initialEmailSent === false ? getInitialSendErrorMessage(initialEmailErrorCode) : ''
   )
+
+  const checkingRef = useRef(false)
+  const resendingRef = useRef(false)
   const lastAutoCheckRef = useRef(0)
-  const initialMountCheckDoneRef = useRef(false)
+
+  const storedCooldown = getRemainingCooldownSeconds(user?.uid, nowMs)
+  const cooldown =
+    initialEmailSent === false && manualSendStatus !== 'sent'
+      ? 0
+      : Math.max(manualCooldownSeconds, storedCooldown)
+
+  const hasPriorSentRecord =
+    user?.uid !== undefined &&
+    (getSentTimestamp(user.uid) !== null || storedCooldown > 0)
+
+  const activeErrorMessage = errorMessage || codeVerificationError
+
+  const emailConfirmedSent =
+    !activeErrorMessage &&
+    manualSendStatus !== 'failed' &&
+    (manualSendStatus === 'sent' ||
+      initialEmailSent === true ||
+      (initialEmailSent !== false && hasPriorSentRecord))
 
   // Process incoming Firebase email verification link (?mode=verifyEmail&oobCode=...)
   useEffect(() => {
@@ -164,35 +211,28 @@ export default function VerifyEmail() {
     }
   }, [hasEmailActionCode, oobCodeParam, checkEmailVerification, setSearchParams])
 
-  // Refresh verification status when returning directly to /verify-email (e.g. via Firebase Continue URL)
+  // Persist initialEmailSent=true cooldown if user resolved right after initial render
   useEffect(() => {
-    if (
-      initialMountCheckDoneRef.current ||
-      loading ||
-      hasEmailActionCode ||
-      codeVerifiedSuccess ||
-      !user ||
-      emailVerified ||
-      initialEmailSent !== undefined
-    ) {
-      return
+    if (user?.uid && initialEmailSent === true && getRemainingCooldownSeconds(user.uid) === 0 && manualSendStatus === 'idle') {
+      persistCooldown(user.uid, RESEND_COOLDOWN_SECONDS)
     }
-    initialMountCheckDoneRef.current = true
-    checkEmailVerification().catch(() => {})
-  }, [loading, hasEmailActionCode, codeVerifiedSuccess, user, emailVerified, initialEmailSent, checkEmailVerification])
+  }, [user?.uid, initialEmailSent, manualSendStatus])
 
   // Countdown timer for resend cooldown
+  const hasActiveCooldown = cooldown > 0
   useEffect(() => {
-    if (cooldown <= 0) return
+    if (!hasActiveCooldown) return
     const timer = window.setInterval(() => {
-      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+      setNowMs(Date.now())
+      setManualCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1))
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [cooldown])
+  }, [hasActiveCooldown])
 
   const handleCheckVerification = useCallback(
     async (silent = false) => {
-      if (!user || checking) return
+      if (!user || checkingRef.current) return
+      checkingRef.current = true
       if (!silent) {
         setErrorMessage('')
         setInfoMessage('')
@@ -231,13 +271,14 @@ export default function VerifyEmail() {
           }
         }
       } finally {
+        checkingRef.current = false
         setChecking(false)
       }
     },
-    [user, checking, checkEmailVerification, role, navigate]
+    [user, checkEmailVerification, role, navigate]
   )
 
-  // Automatically detect verification if the user verified in another tab and returns
+  // Automatically detect verification if the user verified in another tab and returns (never sends email)
   useEffect(() => {
     if (!user || emailVerified) return
 
@@ -254,16 +295,19 @@ export default function VerifyEmail() {
   }, [user, emailVerified, handleCheckVerification])
 
   const handleResend = async () => {
-    if (!user || resending || cooldown > 0) return
+    if (!user || resendingRef.current || resending || cooldown > 0) return
+    resendingRef.current = true
     setErrorMessage('')
+    setCodeVerificationError('')
     setInfoMessage('')
     setSuccessMessage('')
     setResending(true)
     try {
       await resendVerificationEmail()
-      setEmailConfirmedSent(true)
       persistCooldown(user.uid, RESEND_COOLDOWN_SECONDS)
-      setCooldown(RESEND_COOLDOWN_SECONDS)
+      setNowMs(Date.now())
+      setManualCooldownSeconds(RESEND_COOLDOWN_SECONDS)
+      setManualSendStatus('sent')
       setSuccessMessage('A verification email has been sent. Please check your inbox.')
     } catch (err: unknown) {
       const code = ((err as { code?: string })?.code || 'unknown').toLowerCase()
@@ -271,14 +315,18 @@ export default function VerifyEmail() {
         uid: user.uid,
         code,
       })
+      setManualSendStatus('failed')
       if (code === 'auth/too-many-requests') {
-        setErrorMessage('Too many verification emails requested. Please wait a few minutes before trying again.')
+        setErrorMessage(
+          'Too many verification emails requested. Please wait a few minutes before trying again, and check your inbox or spam folder in case an earlier verification link already arrived.'
+        )
       } else if (code === 'auth/network-request-failed') {
         setErrorMessage('Network error while sending the verification email. Please check your connection and try again.')
       } else {
         setErrorMessage('Could not send verification email right now. Please try again.')
       }
     } finally {
+      resendingRef.current = false
       setResending(false)
     }
   }
@@ -408,8 +456,6 @@ export default function VerifyEmail() {
     return <Navigate to="/login" replace />
   }
 
-  const activeErrorMessage = errorMessage || codeVerificationError
-
   return (
     <div className="min-h-screen bg-slate-50/70 flex items-center justify-center px-4 py-16">
       <div className="w-full max-w-md space-y-6">
@@ -430,7 +476,7 @@ export default function VerifyEmail() {
               <p className="text-slate-500 text-sm">
                 {emailConfirmedSent
                   ? "We've sent a verification link to:"
-                  : initialEmailSent === false
+                  : activeErrorMessage || manualSendStatus === 'failed' || initialEmailSent === false
                   ? 'Verification email not sent yet for:'
                   : 'Please verify ownership of your registered email:'}
               </p>
@@ -443,8 +489,8 @@ export default function VerifyEmail() {
             <p className="text-xs text-slate-500 leading-relaxed pt-1">
               {emailConfirmedSent
                 ? "Open your inbox and click the verification link from Firebase to activate your Scholivo account. If you don't see it within a minute, check your spam or junk folder."
-                : initialEmailSent === false
-                ? 'Click "Resend Verification Email" below to send a verification link to your inbox, then open the link to activate your Scholivo account.'
+                : activeErrorMessage || manualSendStatus === 'failed' || initialEmailSent === false
+                ? 'Review the message below, check your inbox or spam folder for any earlier verification email, or use "Resend Verification Email" when ready.'
                 : 'Check your inbox (and spam or junk folder) for a Firebase verification link, or click "Resend Verification Email" below to request a new link.'}
             </p>
           </div>

@@ -52,26 +52,40 @@ function getSafeErrorCode(err: unknown): string {
   return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : 'unknown'
 }
 
-async function sendVerificationEmailWithContinueUrl(targetUser: User): Promise<void> {
-  const origin = typeof window !== 'undefined' ? window.location?.origin : ''
-  if (origin && /^https?:\/\//i.test(origin)) {
-    try {
-      await sendEmailVerification(targetUser, {
-        url: `${origin}/verify-email`,
-      })
-      return
-    } catch (err: unknown) {
-      const code = getSafeErrorCode(err)
-      if (
-        code !== 'auth/unauthorized-continue-uri' &&
-        code !== 'auth/invalid-continue-uri' &&
-        code !== 'auth/missing-continue-uri'
-      ) {
-        throw err
-      }
-    }
+const VERIFICATION_SENT_AT_KEY_PREFIX = 'scholivo_verify_email_sent_at_'
+const inFlightVerificationSends = new Map<string, Promise<void>>()
+
+function recordVerificationEmailSent(uid: string) {
+  const nowStr = String(Date.now())
+  try {
+    localStorage.setItem(`${VERIFICATION_SENT_AT_KEY_PREFIX}${uid}`, nowStr)
+  } catch {
+    // Ignore storage unavailability
   }
-  await sendEmailVerification(targetUser)
+  try {
+    sessionStorage.setItem(`scholivo_verify_email_cooldown_${uid}`, String(Date.now() + 60_000))
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+async function sendVerificationEmailSafely(targetUser: User): Promise<void> {
+  const existing = inFlightVerificationSends.get(targetUser.uid)
+  if (existing) {
+    return existing
+  }
+
+  const request = (async () => {
+    await sendEmailVerification(targetUser)
+    recordVerificationEmailSent(targetUser.uid)
+  })()
+
+  inFlightVerificationSends.set(targetUser.uid, request)
+  try {
+    await request
+  } finally {
+    inFlightVerificationSends.delete(targetUser.uid)
+  }
 }
 
 function isTransientFirestoreError(err: unknown): boolean {
@@ -464,7 +478,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!newUser.emailVerified) {
         currentStep = 'auth:sendVerificationEmail'
         try {
-          await sendVerificationEmailWithContinueUrl(newUser)
+          await sendVerificationEmailSafely(newUser)
           verificationEmailSent = true
         } catch (verifyErr) {
           verificationEmailErrorCode = getSafeErrorCode(verifyErr)
@@ -496,7 +510,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!current) {
       throw new Error('No authenticated user found.')
     }
-    await sendVerificationEmailWithContinueUrl(current)
+    await sendVerificationEmailSafely(current)
   }
 
   const checkEmailVerification = async (): Promise<boolean> => {
