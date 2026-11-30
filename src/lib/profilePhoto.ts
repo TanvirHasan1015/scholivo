@@ -1,13 +1,7 @@
 import { updateProfile } from 'firebase/auth'
-import {
-  deleteObject,
-  getDownloadURL,
-  ref as storageRef,
-  uploadBytesResumable,
-} from 'firebase/storage'
-import { auth, storage } from '@/lib/firebase'
+import { auth } from '@/lib/firebase'
 
-export const MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024 // 5 MB
+export const MAX_PROFILE_PHOTO_BYTES = 3 * 1024 * 1024 // 3 MB
 
 const ALLOWED_PHOTO_MIME_TYPES = new Set([
   'image/jpeg',
@@ -15,6 +9,8 @@ const ALLOWED_PHOTO_MIME_TYPES = new Set([
   'image/png',
   'image/webp',
 ])
+
+const API_URL = '/api/profile-photo'
 
 export const PROFILE_PHOTO_UPDATED_EVENT = 'scholivo:profile-photo-updated'
 
@@ -24,12 +20,16 @@ export function validateProfilePhotoFile(file: File): {
   error?: string
 } {
   const lower = file.name.toLowerCase()
+
   const hasAllowedExt =
     lower.endsWith('.jpg') ||
     lower.endsWith('.jpeg') ||
     lower.endsWith('.png') ||
     lower.endsWith('.webp')
-  const hasAllowedMime = Boolean(file.type && ALLOWED_PHOTO_MIME_TYPES.has(file.type.toLowerCase()))
+
+  const hasAllowedMime = Boolean(
+    file.type && ALLOWED_PHOTO_MIME_TYPES.has(file.type.toLowerCase())
+  )
 
   if (!hasAllowedExt || (file.type && !hasAllowedMime)) {
     return {
@@ -47,30 +47,57 @@ export function validateProfilePhotoFile(file: File): {
     }
   }
 
-  if (file.size >= MAX_PROFILE_PHOTO_BYTES) {
+  if (file.size > MAX_PROFILE_PHOTO_BYTES) {
     return {
       valid: false,
       contentType: '',
-      error: 'Profile image must be smaller than 5 MB.',
+      error: 'Profile image must be 3 MB or smaller.',
     }
   }
 
   const contentType = lower.endsWith('.png')
     ? 'image/png'
     : lower.endsWith('.webp')
-    ? 'image/webp'
-    : 'image/jpeg'
+      ? 'image/webp'
+      : 'image/jpeg'
 
   return { valid: true, contentType }
 }
 
 export function notifyProfilePhotoChanged(uid: string, photoURL: string): void {
   if (typeof window === 'undefined') return
+
   window.dispatchEvent(
-    new CustomEvent<{ uid: string; photoURL: string }>(PROFILE_PHOTO_UPDATED_EVENT, {
-      detail: { uid, photoURL },
-    })
+    new CustomEvent<{ uid: string; photoURL: string }>(
+      PROFILE_PHOTO_UPDATED_EVENT,
+      {
+        detail: { uid, photoURL },
+      }
+    )
   )
+}
+
+async function getIdToken(uid: string): Promise<string> {
+  const currentUser = auth.currentUser
+
+  if (!currentUser || currentUser.uid !== uid) {
+    throw new Error('You must be signed in to upload a profile photo.')
+  }
+
+  return currentUser.getIdToken()
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer()
+  const bytes = new Uint8Array(buffer)
+
+  let binary = ''
+
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+
+  return btoa(binary)
 }
 
 export async function uploadUserProfilePhoto(
@@ -81,67 +108,95 @@ export async function uploadUserProfilePhoto(
   if (!uid) {
     throw new Error('You must be signed in to upload a profile photo.')
   }
+
   const check = validateProfilePhotoFile(file)
+
   if (!check.valid) {
     throw new Error(check.error || 'Invalid profile image file.')
   }
 
-  // Deterministic path per user avoids orphaned files when replacing a photo
-  const fileRef = storageRef(storage, `profilePhotos/${uid}/profile`)
-  const uploadTask = uploadBytesResumable(fileRef, file, {
-    contentType: check.contentType,
-  })
+  const idToken = await getIdToken(uid)
+  const imageBase64 = await fileToBase64(file)
 
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-    const timer = window.setTimeout(() => {
-      if (settled) return
-      settled = true
-      uploadTask.cancel()
-      const err = new Error('Profile photo upload timed out.') as Error & { code: string }
-      err.code = 'storage/timeout'
-      reject(err)
-    }, timeoutMs)
+  const controller = new AbortController()
 
-    uploadTask.on(
-      'state_changed',
-      undefined,
-      (err) => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(timer)
-        reject(err)
+  const timer = window.setTimeout(() => {
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
       },
-      () => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(timer)
-        resolve()
-      }
-    )
-  })
-
-  const downloadUrl = await getDownloadURL(fileRef)
-
-  if (auth.currentUser && auth.currentUser.uid === uid) {
-    await updateProfile(auth.currentUser, { photoURL: downloadUrl }).catch(() => {
-      // Non-blocking Auth profile sync
+      body: JSON.stringify({
+        imageBase64,
+        contentType: check.contentType,
+      }),
+      signal: controller.signal,
     })
-  }
-  notifyProfilePhotoChanged(uid, downloadUrl)
 
-  return downloadUrl
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(result.error || 'Profile photo upload failed.')
+    }
+
+    const photoURL = result.photoURL
+
+    if (!photoURL) {
+      throw new Error('The server did not return a photo URL.')
+    }
+
+    if (auth.currentUser && auth.currentUser.uid === uid) {
+      await updateProfile(auth.currentUser, { photoURL }).catch(() => {
+        // Non-blocking Auth profile sync
+      })
+    }
+
+    notifyProfilePhotoChanged(uid, photoURL)
+
+    return photoURL
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutError = new Error('Profile photo upload timed out.') as Error & {
+        code: string
+      }
+      timeoutError.code = 'storage/timeout'
+      throw timeoutError
+    }
+
+    throw err
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
 export async function removeUserProfilePhoto(uid: string): Promise<void> {
   if (!uid) return
-  const fileRef = storageRef(storage, `profilePhotos/${uid}/profile`)
-  try {
-    await deleteObject(fileRef)
-  } catch (err) {
-    const code = (err as { code?: string })?.code
-    if (code !== 'storage/object-not-found') {
-      throw err
+
+  const idToken = await getIdToken(uid)
+
+  const extensions = ['jpg', 'png', 'webp']
+
+  for (const extension of extensions) {
+    const filePath = `${uid}/profile.${extension}`
+
+    const response = await fetch(API_URL, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ filePath }),
+    })
+
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(result.error || 'Profile photo removal failed.')
     }
   }
 
@@ -150,5 +205,6 @@ export async function removeUserProfilePhoto(uid: string): Promise<void> {
       // Non-blocking Auth profile sync
     })
   }
+
   notifyProfilePhotoChanged(uid, '')
 }
