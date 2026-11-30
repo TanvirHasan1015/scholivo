@@ -3,34 +3,38 @@ import { createClient } from '@supabase/supabase-js';
 import { initializeApp, cert, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
-const SUPABASE_URL = process.env.SUPABASE_URL!;
-const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY!;
-const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT!;
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT;
 
 const BUCKET = 'scholivo_profile';
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
-
-if (!getApps().length) {
-  initializeApp({
-    credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)),
-  });
-}
-
-const firebaseAuth = getAuth();
+const MAX_IMAGE_SIZE = 3 * 1024 * 1024;
 
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
 ) {
+  if (req.method !== 'POST' && req.method !== 'DELETE') {
+    return res.status(405).json({ error: 'Method not allowed.' });
+  }
+
+  if (!SUPABASE_URL || !SUPABASE_SECRET_KEY || !FIREBASE_SERVICE_ACCOUNT) {
+    return res.status(500).json({ error: 'Server configuration missing.' });
+  }
+
   try {
-    if (!SUPABASE_URL || !SUPABASE_SECRET_KEY || !FIREBASE_SERVICE_ACCOUNT) {
-      return res.status(500).json({ error: 'Server configuration missing.' });
+    if (!getApps().length) {
+      initializeApp({
+        credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)),
+      });
     }
 
-    if (req.method !== 'POST' && req.method !== 'DELETE') {
-      return res.status(405).json({ error: 'Method not allowed.' });
-    }
+    const firebaseAuth = getAuth();
+
+    const supabase = createClient(
+      SUPABASE_URL,
+      SUPABASE_SECRET_KEY
+    );
 
     const authHeader = req.headers.authorization;
 
@@ -49,16 +53,26 @@ export default async function handler(
         return res.status(400).json({ error: 'Image data missing.' });
       }
 
-      const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+      const allowedTypes = [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+      ];
 
       if (!allowedTypes.includes(contentType)) {
         return res.status(400).json({ error: 'Unsupported image type.' });
       }
 
+      if (typeof imageBase64 !== 'string') {
+        return res.status(400).json({ error: 'Invalid image data.' });
+      }
+
       const imageBuffer = Buffer.from(imageBase64, 'base64');
 
-      if (imageBuffer.length > 5 * 1024 * 1024) {
-        return res.status(413).json({ error: 'Image exceeds 5 MB.' });
+      if (imageBuffer.length === 0 || imageBuffer.length > MAX_IMAGE_SIZE) {
+        return res.status(413).json({
+          error: 'Image must be smaller than 3 MB.',
+        });
       }
 
       const extension =
@@ -78,7 +92,8 @@ export default async function handler(
         });
 
       if (uploadError) {
-        return res.status(500).json({ error: uploadError.message });
+        console.error('Supabase upload error:', uploadError);
+        return res.status(500).json({ error: 'Upload failed.' });
       }
 
       const { data } = supabase.storage
@@ -94,7 +109,13 @@ export default async function handler(
     if (req.method === 'DELETE') {
       const { filePath } = req.body ?? {};
 
-      if (!filePath || !filePath.startsWith(`${uid}/`)) {
+      const allowedPaths = [
+        `${uid}/profile.jpg`,
+        `${uid}/profile.png`,
+        `${uid}/profile.webp`,
+      ];
+
+      if (!allowedPaths.includes(filePath)) {
         return res.status(400).json({ error: 'Invalid file path.' });
       }
 
@@ -103,14 +124,23 @@ export default async function handler(
         .remove([filePath]);
 
       if (deleteError) {
-        return res.status(500).json({ error: deleteError.message });
+        console.error('Supabase delete error:', deleteError);
+        return res.status(500).json({ error: 'Delete failed.' });
       }
 
       return res.status(200).json({ success: true });
     }
   } catch (error) {
     console.error('Profile photo API error:', error);
-    return res.status(401).json({ error: 'Authentication or request failed.' });
+
+    if (
+      error instanceof Error &&
+      (error.name === 'FirebaseAuthError' ||
+        error.message.toLowerCase().includes('token'))
+    ) {
+      return res.status(401).json({ error: 'Invalid authentication.' });
+    }
+
+    return res.status(500).json({ error: 'Internal server error.' });
   }
 }
-
